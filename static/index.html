@@ -1965,6 +1965,31 @@
         <span class="menu-desc">自动刷章节 · 视频倍速 · AI 答测验</span>
       </button>
     </div>
+    <details class="ai-panel card" id="dual-ai-panel">
+      <summary>作业 / 考试双模型设置</summary>
+      <p class="muted">主模型与复核模型独立作答；API Key 保存在系统凭据库，页面不会回显。</p>
+      <div class="study-grid">
+        <div>
+          <strong>主模型</strong>
+          <label class="field">Base URL<input id="primary-ai-url" type="text" placeholder="https://api.openai.com/v1"></label>
+          <label class="field">模型<input id="primary-ai-model" type="text" placeholder="gpt-4o-mini"></label>
+          <label class="field">API Key<input id="primary-ai-key" type="password" placeholder="留空则保留已保存的 Key"></label>
+        </div>
+        <div>
+          <strong>复核模型</strong>
+          <label class="field">Base URL<input id="reviewer-ai-url" type="text" placeholder="https://api.openai.com/v1"></label>
+          <label class="field">模型<input id="reviewer-ai-model" type="text" placeholder="另一个独立模型"></label>
+          <label class="field">API Key<input id="reviewer-ai-key" type="password" placeholder="留空则保留已保存的 Key"></label>
+        </div>
+      </div>
+      <label class="field">自动处理置信度阈值
+        <input id="dual-ai-threshold" type="number" min="0.5" max="1" step="0.01" value="0.9">
+      </label>
+      <div class="study-actions">
+        <button id="btn-save-dual-ai" class="btn-primary" type="button">保存双模型设置</button>
+        <span id="dual-ai-status" class="muted"></span>
+      </div>
+    </details>
   </section>
 
   <!-- 抓取结果 -->
@@ -2082,19 +2107,28 @@
 
       <!-- 手势 / 签到码 -->
       <div id="sign-code-block" hidden>
-        <p class="sign-block-title">本次签到码</p>
-        <p id="sign-code-value" class="sign-code-value"></p>
-        <p class="muted">系统将自动按该码提交，无需手动输入</p>
+        <p class="sign-block-title">本次手势 / 签到码</p>
+        <input id="sign-code-value" type="text" inputmode="numeric" placeholder="平台未公开时请手动输入">
+        <p class="muted">仅使用平台对当前学生公开的码；未公开时需要你在本机输入。</p>
       </div>
 
-      <!-- 位置签到 -->
+      <!-- 位置上报（位置签到，或任何开启位置要求的签到类型） -->
       <div id="sign-location-block" hidden>
-        <p class="sign-block-title">签到要求的位置</p>
+        <p class="sign-block-title" id="sign-location-title">签到要求的位置</p>
         <p id="sign-location-value" class="sign-location-value"></p>
-        <label class="check sign-location-check">
-          <input type="checkbox" id="sign-use-location" checked>
-          使用要求的位置签到（无视实际所在位置）
+        <p id="sign-location-coord" class="muted" hidden></p>
+        <label class="field">我的当前位置描述
+          <input id="sign-my-address" type="text" placeholder="例如：教学楼 A 座">
         </label>
+        <div class="study-grid">
+          <label class="field">纬度<input id="sign-my-latitude" type="number" step="any"></label>
+          <label class="field">经度<input id="sign-my-longitude" type="number" step="any"></label>
+        </div>
+        <div class="sign-actions">
+          <button id="sign-use-browser-location" class="btn-ghost" type="button">获取当前设备定位</button>
+          <button id="sign-save-location" class="btn-ghost" type="button">保存为本机预设</button>
+        </div>
+        <p class="muted">打开弹窗时会自动读取当前设备定位并转换为经纬度；也可手动刷新或填写自己的本机预设。</p>
       </div>
 
       <!-- 二维码签到 -->
@@ -2108,6 +2142,16 @@
         <button id="sign-qrcode-refresh" class="btn-ghost" type="button">刷新二维码</button>
       </div>
 
+      <!-- 图形验证码（触发时由官方组件弹出，本人手动完成） -->
+      <div id="sign-captcha-block" hidden>
+        <p class="sign-block-title">图形验证码（请本人手动完成）</p>
+        <p class="muted">本次签到触发了平台的交互式验证码，请在下方完成验证，通过后会自动携带验证结果重新提交。</p>
+        <div id="sign-captcha"></div>
+        <div class="sign-actions">
+          <button id="sign-captcha-show" class="btn-ghost" type="button">弹出验证码</button>
+        </div>
+      </div>
+
       <div class="sign-actions">
         <button id="sign-submit" class="btn-primary" type="button" disabled>签到</button>
       </div>
@@ -2115,6 +2159,21 @@
     </div>
   </div>
 </div>
+<!-- 作业 / 考试答案草稿（只读，不提供自动提交） -->
+<div id="assessment-modal" class="sign-modal" hidden>
+  <div class="sign-dialog">
+    <div class="sign-dialog-head">
+      <h3 id="assessment-modal-title">答案草稿</h3>
+      <button id="assessment-modal-close" class="btn-ghost" type="button">×</button>
+    </div>
+    <div class="sign-dialog-body">
+      <p id="assessment-modal-status">正在准备…</p>
+      <ol id="assessment-answer-list" class="chapter-list"></ol>
+      <p class="muted">这里只生成并展示草稿，不会自动提交。正式考试必须逐题人工核对，并在学习通页面完成最终操作。</p>
+    </div>
+  </div>
+</div>
+<script src="//captcha.chaoxing.com/load.min.js"></script>
 <script src="/static/app.js"></script>
 
 

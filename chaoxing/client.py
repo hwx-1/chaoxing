@@ -39,7 +39,9 @@ FANYALOGIN = "https://passport2.chaoxing.com/fanyalogin"
 ACCOUNT_MANAGE = "https://passport2.chaoxing.com/mooc/accountManage"
 COURSE_LIST_HTML = "https://mooc1-1.chaoxing.com/visit/courselistdata"
 COURSE_LIST_JSON = "https://mooc1-api.chaoxing.com/mycourse/backclazzdata"
-COURSE_PAGE = "https://mooc2-ans.chaoxing.com/mycourse/stu"
+COURSE_ENTRY = "https://mooc1-1.chaoxing.com/mooc-ans/visit/stucoursemiddle"
+COURSE_PAGE = "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu"
+COURSE_PAGE_LEGACY = "https://mooc2-ans.chaoxing.com/mycourse/stu"
 ACTIVE_LIST = "https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist"
 ACTIVE_INFO = "https://mobilelearn.chaoxing.com/v2/apis/active/getPPTActiveInfo"
 
@@ -310,23 +312,19 @@ class ChaoxingClient:
         :param want_work / want_exam: 按需抓取，未选中的部分不发请求，
             供 Web 端「作业」「考试」分类各自独立抓取使用。
         """
-        response = self.session.get(COURSE_PAGE, params={
-            "courseid": course["courseId"],
-            "cpi": course.get("cpi", ""),
-            "clazzid": course["clazzId"],
-            "pageHeader": 8,
-        }, timeout=self.timeout)
-        if response.status_code != 200:
-            raise ChaoxingError("课程首页 HTTP %s" % response.status_code)
+        response, work_url, exam_url = self._get_course_task_page(course)
         self._dump("course_%s.html" % course["courseId"], response.text)
-
-        work_url, exam_url = parsers.parse_course_page(response.text)
+        navigation_course = dict(course)
+        navigation_course.update(parsers.parse_course_context(response.text))
+        navigation_course.setdefault("ut", "s")
         homeworks, exams, errors = [], [], []
 
         if want_work:
             if work_url:
-                url = parsers.ensure_course_params(work_url, course)
+                url = parsers.ensure_course_params(work_url, navigation_course)
                 work_response = self.session.get(url, timeout=self.timeout)
+                if work_response.status_code != 200:
+                    raise ChaoxingError("作业列表 HTTP %s" % work_response.status_code)
                 self._dump("work_%s.html" % course["courseId"], work_response.text)
                 homeworks = parsers.parse_task_list_html(
                     work_response.text, str(work_response.url))
@@ -336,9 +334,11 @@ class ChaoxingClient:
 
         if want_exam:
             if exam_url:
-                url = parsers.ensure_course_params(exam_url, course)
+                url = parsers.ensure_course_params(exam_url, navigation_course)
                 url = self._patch_fid(url)
                 exam_response = self.session.get(url, timeout=self.timeout)
+                if exam_response.status_code != 200:
+                    raise ChaoxingError("考试列表 HTTP %s" % exam_response.status_code)
                 self._dump("exam_%s.html" % course["courseId"], exam_response.text)
                 exams = parsers.parse_task_list_html(
                     exam_response.text, str(exam_response.url))
@@ -347,6 +347,46 @@ class ChaoxingClient:
                 errors.append("课程首页未找到考试入口（页面结构可能已调整）")
 
         return homeworks, exams, errors
+
+    def _get_course_task_page(self, course):
+        """Open a course through its real student entry before reading nav URLs.
+
+        The direct ``mycourse/stu`` URL now returns an HTTP-200 “invalid
+        parameter” page for some accounts because it lacks navigation state.
+        ``stucoursemiddle`` is the same entry used by the course card and
+        establishes that state.  Direct URLs remain as compatibility fallbacks.
+        """
+        common = {
+            "courseid": course["courseId"],
+            "clazzid": course["clazzId"],
+            "cpi": course.get("cpi", ""),
+        }
+        candidates = [
+            (COURSE_ENTRY, dict(common, vc="1", ismooc2="1", v="2")),
+            (COURSE_PAGE, dict(common, pageHeader="8", v="2")),
+            (COURSE_PAGE_LEGACY, dict(common, pageHeader="8")),
+        ]
+        last_response = None
+        statuses = []
+        for url, params in candidates:
+            response = self.session.get(
+                url, params=params,
+                headers={"Referer": "https://i.chaoxing.com/"},
+                timeout=self.timeout)
+            last_response = response
+            statuses.append(str(response.status_code))
+            if response.status_code != 200:
+                continue
+            work_url, exam_url = parsers.parse_course_page(response.text)
+            if work_url or exam_url:
+                return response, work_url, exam_url
+        if last_response is None:
+            raise ChaoxingError("课程入口请求未执行")
+        if "请重新登录" in last_response.text:
+            raise ChaoxingError("登录状态已失效，请重新登录")
+        if all(status != "200" for status in statuses):
+            raise ChaoxingError("课程入口 HTTP %s" % "/".join(statuses))
+        return last_response, "", ""
 
     def _patch_fid(self, url):
         """考试列表 URL 的 fid 为空时，用会话 Cookie 中的学校 fid 补全。"""

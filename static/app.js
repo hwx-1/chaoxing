@@ -24,8 +24,8 @@ const CAT_META = {
 const COLUMNS = {
   courses: ['课程名称', '授课老师', '课程ID', '班级ID'],
   signs: ['课程', '课程ID', '授课老师', '签到名称', '签到类型', '状态', '已签到/总人数', '开始时间', '结束时间', '操作'],
-  homeworks: ['课程', '课程ID', '授课老师', '作业名称', '状态', '截止时间', '详情'],
-  exams: ['课程', '课程ID', '授课老师', '考试名称', '状态', '截止时间', '详情'],
+  homeworks: ['课程', '课程ID', '授课老师', '作业名称', '状态', '截止时间', '详情 / 操作'],
+  exams: ['课程', '课程ID', '授课老师', '考试名称', '状态', '截止时间', '详情 / 操作'],
 };
 
 const EMPTY_TIP = {
@@ -102,6 +102,7 @@ async function doLogin() {
     state.student = data.student || {};
     renderAccountBar();
     showView('view-menu');
+    loadDualAISettings();
   } catch (err) {
     errorEl.textContent = '网络错误：' + err.message;
     errorEl.hidden = false;
@@ -146,6 +147,7 @@ async function switchAccount(phone) {
     closeStream();
     renderAccountBar();
     showView('view-menu');
+    loadDualAISettings();
   } catch (err) { /* 忽略切换失败 */ }
 }
 
@@ -250,6 +252,65 @@ function addError(text) {
   list.hidden = false;
 }
 
+// ---------------------------------------------------------------- 作业 / 考试双模型设置
+
+async function loadDualAISettings() {
+  if (!state.currentAccount) return;
+  const status = $('#dual-ai-status');
+  try {
+    const response = await fetch('/api/v2/settings/ai-models?account=' +
+      encodeURIComponent(state.currentAccount));
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.message || '读取失败');
+    $('#primary-ai-url').value = data.primary.baseUrl || '';
+    $('#primary-ai-model').value = data.primary.model || '';
+    $('#reviewer-ai-url').value = data.reviewer.baseUrl || '';
+    $('#reviewer-ai-model').value = data.reviewer.model || '';
+    $('#dual-ai-threshold').value = data.threshold || 0.9;
+    $('#primary-ai-key').value = '';
+    $('#reviewer-ai-key').value = '';
+    status.textContent = data.configured ? '已配置' : '尚未完整配置';
+  } catch (err) {
+    status.textContent = '读取设置失败：' + err.message;
+  }
+}
+
+async function saveDualAISettings() {
+  const button = $('#btn-save-dual-ai');
+  const status = $('#dual-ai-status');
+  button.disabled = true;
+  status.textContent = '保存中…';
+  try {
+    const response = await fetch('/api/v2/settings/ai-models', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        account: state.currentAccount,
+        primary: {
+          baseUrl: $('#primary-ai-url').value.trim(),
+          model: $('#primary-ai-model').value.trim(),
+          apiKey: $('#primary-ai-key').value.trim(),
+        },
+        reviewer: {
+          baseUrl: $('#reviewer-ai-url').value.trim(),
+          model: $('#reviewer-ai-model').value.trim(),
+          apiKey: $('#reviewer-ai-key').value.trim(),
+        },
+        threshold: Number($('#dual-ai-threshold').value),
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.message || '保存失败');
+    $('#primary-ai-key').value = '';
+    $('#reviewer-ai-key').value = '';
+    status.textContent = data.warning || '已安全保存';
+  } catch (err) {
+    status.textContent = '保存失败：' + err.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 // ---------------------------------------------------------------- SSE 流式抓取
 
 async function streamSSE(cat, keyword) {
@@ -343,7 +404,13 @@ function appendTaskRow(cat, course, row) {
       statusBadge(row.status),
       esc(row.deadline || '-'),
       row.url
-        ? '<a class="detail-link" href="' + esc(row.url) + '" target="_blank" rel="noopener">查看</a>'
+        ? '<a class="detail-link" href="' + esc(row.url) + '" target="_blank" rel="noopener">查看</a> ' +
+          '<button class="btn-ghost btn-assessment-prepare"' +
+          ' data-kind="' + (cat === 'exams' ? 'exam' : 'homework') + '"' +
+          ' data-url="' + esc(row.url) + '"' +
+          ' data-title="' + esc(row.title || '') + '"' +
+          ' data-course-id="' + esc(course.courseId || '') + '"' +
+          ' data-class-id="' + esc(course.clazzId || '') + '">准备答案</button>'
         : '<span class="muted">-</span>',
     ]);
   }
@@ -842,6 +909,7 @@ $('#btn-refresh').addEventListener('click', () => {
 $('#btn-back-study').addEventListener('click', () => showView('view-menu'));
 $('#btn-load-chapters').addEventListener('click', loadChapters);
 $('#btn-start-study').addEventListener('click', startStudy);
+$('#btn-save-dual-ai').addEventListener('click', saveDualAISettings);
 $('#study-account').addEventListener('change', (ev) => {
   loadStudyCourses(ev.target.value);
 });
@@ -880,11 +948,78 @@ const signState = {
   name: '',
   signType: '',
   location: null,
+  requiredLocation: null,
   selectedObjectId: '',
+  // 图形验证码：本人手动完成官方交互式验证后得到的二次验证令牌
+  validate: '',
 };
+
+// 官方交互式验证码组件实例（懒初始化，仅在触发验证码时创建）
+let signCaptchaInstance = null;
+// 与学习通预签到页 mySignCaptchaUtils 使用的同一 captchaId
+const SIGN_CAPTCHA_ID = 'Qt9FIw9o4pwRjOyqM6yizZBh682qN2TU';
+
+// 初始化官方交互式验证码组件（懒加载，仅首次触发时创建）
+function ensureSignCaptcha() {
+  if (signCaptchaInstance) return true;
+  if (typeof initCXCaptcha !== 'function') {
+    showSignResult(false, '验证码组件未加载，请刷新页面后重试');
+    return false;
+  }
+  try {
+    initCXCaptcha({
+      captchaId: SIGN_CAPTCHA_ID,
+      element: '#sign-captcha',
+      mode: 'popup',
+      type: 'slide',
+      onVerify: (err, data) => {
+        if (err) {
+          showSignResult(false, '验证未通过，请重试');
+          return;
+        }
+        // 本人手动验证通过：保存令牌并自动携带它重新提交签到
+        signState.validate = data.validate || '';
+        showSignResult(true, '验证通过，正在重新提交签到…');
+        submitSign();
+      },
+    }, (instance) => {
+      signCaptchaInstance = instance;
+    }, () => {
+      showSignResult(false, '验证码组件初始化失败，请刷新页面后重试');
+    });
+    return true;
+  } catch (err) {
+    showSignResult(false, '验证码组件初始化失败：' + err.message);
+    return false;
+  }
+}
+
+// 显示验证码区块并弹出官方验证码，供本人手动完成
+function showSignCaptcha() {
+  $('#sign-captcha-block').hidden = false;
+  if (!ensureSignCaptcha()) return;
+  // 组件异步初始化，稍候再弹出
+  const tryPopup = () => {
+    if (signCaptchaInstance && typeof signCaptchaInstance.popUp === 'function') {
+      signCaptchaInstance.popUp();
+    } else {
+      setTimeout(tryPopup, 300);
+    }
+  };
+  tryPopup();
+}
+
+$('#sign-captcha-show').addEventListener('click', () => {
+  showSignCaptcha();
+});
 
 // 表格内「远程签到」按钮（事件委托）
 $('#result-tbody').addEventListener('click', (ev) => {
+  const assessmentBtn = ev.target.closest('.btn-assessment-prepare');
+  if (assessmentBtn) {
+    prepareAssessment(assessmentBtn);
+    return;
+  }
   const btn = ev.target.closest('.btn-sign');
   if (!btn) return;
   openSignModal({
@@ -893,6 +1028,100 @@ $('#result-tbody').addEventListener('click', (ev) => {
     activeId: btn.dataset.activeId,
     name: btn.dataset.name,
   });
+});
+
+function assessmentRequestId() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+    return window.crypto.randomUUID();
+  }
+  return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+}
+
+async function prepareAssessment(btn) {
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = '准备中…';
+  try {
+    const response = await fetch('/api/v2/assessments/prepare', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        account: state.currentAccount,
+        kind: btn.dataset.kind,
+        url: btn.dataset.url,
+        title: btn.dataset.title,
+        courseId: btn.dataset.courseId,
+        clazzId: btn.dataset.classId,
+        idempotencyKey: assessmentRequestId(),
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.message || '创建订单失败');
+    openAssessmentModal(data.order, btn.dataset.kind);
+    await pollAssessmentOrder(data.order.id);
+  } catch (err) {
+    alert('准备答案失败：' + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+}
+
+function openAssessmentModal(order, kind) {
+  $('#assessment-modal').hidden = false;
+  $('#assessment-modal-title').textContent =
+    (kind === 'exam' ? '考试' : '作业') + '答案草稿';
+  $('#assessment-modal-status').textContent = '订单已创建，正在只读解析题目…';
+  $('#assessment-answer-list').innerHTML = '';
+  renderAssessmentOrder(order);
+}
+
+function renderAssessmentOrder(order) {
+  if (!order) return false;
+  const statusMap = {
+    queued: '等待执行', running: '正在生成答案', succeeded: '草稿已生成',
+    waiting_confirmation: '需要本地核对', failed: '生成失败',
+    paused: '任务已暂停', cancelled: '任务已取消',
+  };
+  $('#assessment-modal-status').textContent = statusMap[order.status] || order.status;
+  const item = (order.items || [])[0] || {};
+  const draft = item.result && (item.result.draft || item.result);
+  if (draft && Array.isArray(draft.answers)) {
+    const list = $('#assessment-answer-list');
+    list.innerHTML = '';
+    draft.answers.forEach((answer, index) => {
+      const li = document.createElement('li');
+      const value = typeof answer.answer === 'string'
+        ? answer.answer : JSON.stringify(answer.answer);
+      li.textContent = (index + 1) + '. ' + value + '（置信度 ' +
+        Math.round((answer.confidence || 0) * 100) + '%，' +
+        (answer.reason || answer.status || '待核对') + '）';
+      list.appendChild(li);
+    });
+  }
+  if (item.error_message && !(draft && draft.answers)) {
+    $('#assessment-modal-status').textContent += '：' + item.error_message;
+  }
+  return ['succeeded', 'waiting_confirmation', 'failed', 'paused', 'cancelled']
+    .includes(order.status);
+}
+
+async function pollAssessmentOrder(orderId) {
+  for (let attempt = 0; attempt < 90 && !$('#assessment-modal').hidden; attempt += 1) {
+    const response = await fetch('/api/v2/orders/' + encodeURIComponent(orderId) +
+      '?account=' + encodeURIComponent(state.currentAccount));
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.message || '读取订单失败');
+    if (renderAssessmentOrder(data.order)) return;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
+$('#assessment-modal-close').addEventListener('click', () => {
+  $('#assessment-modal').hidden = true;
+});
+$('#assessment-modal').addEventListener('click', (ev) => {
+  if (ev.target === $('#assessment-modal')) $('#assessment-modal').hidden = true;
 });
 
 function closeSignModal() {
@@ -912,6 +1141,8 @@ async function openSignModal(sign) {
     name: sign.name || '',
     signType: '',
     location: null,
+    requiredLocation: null,
+    locationRequired: false,
     selectedObjectId: '',
   });
   $('#sign-modal-title').textContent = '远程签到：' + (sign.name || sign.activeId);
@@ -923,12 +1154,19 @@ async function openSignModal(sign) {
   $('#sign-photo-grid').innerHTML = '';
   $('#sign-photo-empty').hidden = true;
   $('#sign-code-value').textContent = '';
+  $('#sign-code-value').value = '';
   $('#sign-location-value').textContent = '';
+  $('#sign-my-address').value = '';
+  $('#sign-my-latitude').value = '';
+  $('#sign-my-longitude').value = '';
   $('#sign-result').textContent = '';
   $('#sign-result').className = 'sign-result';
   $('#sign-submit').disabled = true;
   $('#sign-submit').hidden = false;
   $('#sign-submit').textContent = '签到';
+  // 重置图形验证码状态（每次打开弹窗都是全新的一次签到）
+  $('#sign-captcha-block').hidden = true;
+  signState.validate = '';
   $('#sign-modal').hidden = false;
 
   try {
@@ -951,7 +1189,9 @@ async function openSignModal(sign) {
 function renderSignOptions(data) {
   const type = data.signType || '普通签到';
   signState.signType = type;
-  signState.location = data.location || null;
+  signState.requiredLocation = data.requiredLocation || null;
+  // 位置签到，或任何开启位置要求的类型（如手势+位置），都需要上报位置
+  signState.locationRequired = type === '位置签到' || data.ifopenAddress == 1;
   $('#sign-modal-tip').textContent = '签到类型：' + type;
 
   // 拍照签到：照片选择
@@ -975,51 +1215,270 @@ function renderSignOptions(data) {
         });
         item.classList.add('selected');
         signState.selectedObjectId = objectId;
-        $('#sign-submit').disabled = false;
+        updateSignSubmitState();
       });
       grid.appendChild(item);
     });
     $('#sign-photo-empty').hidden = photos.length > 0;
     $('#sign-photo-block').hidden = false;
-    // 未选照片前不可提交（拍照签到必须带图）
-    $('#sign-submit').disabled = true;
   } else if (type === '二维码签到') {
     // 二维码签到：展示二维码供手机扫码（不代提交）
     $('#sign-qrcode-block').hidden = false;
     $('#sign-submit').hidden = true;
     renderSignQrcode(data.qrcode || '');
     return;
-  } else {
-    // 非拍照签到：无附加材料即可直接提交
-    $('#sign-submit').disabled = false;
   }
 
-  // 手势 / 签到码：显示码（仅展示，服务端自动校验）
+  // 手势 / 签到码：优先显示学生端公开的码；平台未公开时由用户手动输入，
+  // 不伪造或猜测——码为空时禁止提交（提交前服务端会先校验）
   if (type === '手势签到' || type === '签到码签到') {
-    $('#sign-code-value').textContent = data.signcode || '（未公开）';
+    $('#sign-code-value').value = data.signcode || '';
     $('#sign-code-block').hidden = false;
   }
 
-  // 位置签到：显示要求位置，默认按该位置提交；缺坐标则禁止提交
-  if (type === '位置签到') {
-    const loc = signState.location;
-    if (loc && loc.latitude && loc.longitude &&
-        loc.latitude !== '0' && loc.longitude !== '0') {
-      $('#sign-location-value').innerHTML =
-        '地点：' + esc(loc.text || '（未指定）') + '<br>' +
-        '经纬度：' + esc(loc.latitude) + ' , ' + esc(loc.longitude);
-      $('#sign-location-block').hidden = false;
-      $('#sign-submit').disabled = false;
-    } else {
-      $('#sign-location-value').innerHTML =
-        '地点：' + esc((loc && loc.text) || '（未指定）') + '<br>' +
-        '<span style="color:#b91c1c">未能获取教师指定位置的经纬度，' +
-        '请稍后重试或手动签到</span>';
-      $('#sign-location-block').hidden = false;
-      $('#sign-submit').disabled = true;
+  // 位置上报：位置签到或开启位置要求的类型。教师位置只展示，
+  // 打开弹窗自动读取当前设备定位（WGS84→BD09）并直接用于提交；
+  // 定位失败时回退到本机预设 / 手动填写。
+  if (signState.locationRequired) {
+    const required = signState.requiredLocation;
+    $('#sign-location-title').textContent = type === '位置签到'
+      ? '签到要求的位置' : '本签到要求上报位置';
+    $('#sign-location-value').textContent = required && required.text
+      ? required.text + (required.range ? '（范围：' + required.range + '）' : '')
+      : '教师未提供文字地点';
+    loadOwnLocationPreset();
+    $('#sign-location-block').hidden = false;
+    updateTeacherDistance();
+    autoLocateForSign();
+  }
+  updateSignSubmitState();
+}
+
+// 统一计算提交按钮状态：拍照要图、手势/码要码、需位置时要位置
+function updateSignSubmitState() {
+  const type = signState.signType;
+  if (type === '拍照签到') {
+    $('#sign-submit').disabled = !signState.selectedObjectId;
+    return;
+  }
+  if ((type === '手势签到' || type === '签到码签到') &&
+      !$('#sign-code-value').value.trim()) {
+    $('#sign-submit').disabled = true;
+    return;
+  }
+  if (signState.locationRequired) {
+    $('#sign-submit').disabled = !ownLocationFromInputs();
+    return;
+  }
+  $('#sign-submit').disabled = false;
+}
+
+// 自动获取当前设备定位并转换为真实经纬度（成功后直接填充待提交）
+function autoLocateForSign() {
+  if (!navigator.geolocation) return;
+  navigator.geolocation.getCurrentPosition((position) => {
+    // 弹窗已关闭或已切换到不需要位置的签到时忽略结果
+    if ($('#sign-modal').hidden || !signState.locationRequired) return;
+    fillOwnLocation(position.coords.latitude, position.coords.longitude,
+      position.coords.accuracy);
+  }, () => {
+    // 定位失败：保留本机预设 / 手动填写，不打断流程
+  }, {
+    enableHighAccuracy: true, timeout: 15000, maximumAge: 30000,
+  });
+}
+
+// 把 WGS84 定位转成 BD09 并自动填充经纬度 + 反查中文地址，用户只需点签到
+function fillOwnLocation(wgsLat, wgsLng, accuracy) {
+  const point = wgs84ToBd09(wgsLat, wgsLng);
+  const latitude = point.latitude.toFixed(7);
+  const longitude = point.longitude.toFixed(7);
+  $('#sign-my-latitude').value = latitude;
+  $('#sign-my-longitude').value = longitude;
+  // 先占位，逆地理编码成功后替换为真实地址
+  $('#sign-my-address').value = '当前设备定位';
+  updateSignSubmitState();
+  updateTeacherDistance();
+  showSignResult(true, '已自动获取当前定位，精度约 ' +
+    Math.round(accuracy || 0) + ' 米，正在解析地址…');
+  fillAddressByReverseGeocode(latitude, longitude);
+}
+
+// 坐标 → 中文地址（后端百度逆地理编码），自动填充位置描述
+function fillAddressByReverseGeocode(latitude, longitude) {
+  fetch('/api/sign/reverse-geocode?latitude=' + encodeURIComponent(latitude) +
+    '&longitude=' + encodeURIComponent(longitude))
+    .then((response) => response.json())
+    .then((data) => {
+      // 弹窗已关闭或坐标已被用户改动时不覆盖
+      if ($('#sign-modal').hidden) return;
+      if ($('#sign-my-latitude').value !== latitude ||
+          $('#sign-my-longitude').value !== longitude) return;
+      if (data.ok && data.address) {
+        $('#sign-my-address').value = data.address;
+        updateSignSubmitState();
+        updateTeacherDistance();
+        showSignResult(true, '已自动填充当前位置：' + data.address);
+      } else {
+        showSignResult(true, '已获取定位（地址解析失败，可手动填写）');
+      }
+    })
+    .catch(() => {
+      showSignResult(true, '已获取定位（地址解析失败，可手动填写）');
+    });
+}
+
+function locationStorageKey() {
+  return 'xxt-own-location:' + state.currentAccount;
+}
+
+function ownLocationFromInputs() {
+  const address = $('#sign-my-address').value.trim();
+  const latitude = $('#sign-my-latitude').value.trim();
+  const longitude = $('#sign-my-longitude').value.trim();
+  const lat = Number(latitude);
+  const lng = Number(longitude);
+  if (!address || !latitude || !longitude || !Number.isFinite(lat) ||
+      !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  return { text: address, latitude, longitude };
+}
+
+function loadOwnLocationPreset() {
+  try {
+    const preset = JSON.parse(localStorage.getItem(locationStorageKey()) || 'null');
+    if (!preset) return;
+    $('#sign-my-address').value = preset.text || '';
+    $('#sign-my-latitude').value = preset.latitude || '';
+    $('#sign-my-longitude').value = preset.longitude || '';
+  } catch (err) { /* 无效本地预设直接忽略 */ }
+}
+
+// 两个 BD09 坐标之间的球面距离（米）
+function distanceMeters(lat1, lng1, lat2, lng2) {
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLng = (lng2 - lng1) * rad;
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) *
+    Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * 6371000 * Math.asin(Math.sqrt(a));
+}
+
+// 展示教师签到点的经纬度，并在学生定位后显示与教师签到点的距离
+function updateTeacherDistance() {
+  const coord = $('#sign-location-coord');
+  const required = signState.requiredLocation;
+  let coordinateText = '';
+  const teacherLat = required ? Number(required.latitude) : NaN;
+  const teacherLng = required ? Number(required.longitude) : NaN;
+  if (Number.isFinite(teacherLat) && Number.isFinite(teacherLng)) {
+    coordinateText = '教师签到点坐标：纬度 ' + teacherLat.toFixed(6) +
+      '，经度 ' + teacherLng.toFixed(6);
+  }
+  const own = ownLocationFromInputs();
+  if (own && Number.isFinite(teacherLat) && Number.isFinite(teacherLng)) {
+    const meters = distanceMeters(teacherLat, teacherLng,
+      Number(own.latitude), Number(own.longitude));
+    const range = required.range ? parseInt(required.range, 10) : NaN;
+    let distanceText = '距教师签到点约 ' + Math.round(meters) + ' 米';
+    if (Number.isFinite(range)) {
+      distanceText += meters <= range
+        ? '（在 ' + range + ' 米范围内）'
+        : '（超出 ' + range + ' 米范围）';
     }
+    coordinateText = coordinateText
+      ? coordinateText + '；' + distanceText : distanceText;
+  }
+  if (coordinateText) {
+    coord.textContent = coordinateText;
+    coord.hidden = false;
+  } else {
+    coord.hidden = true;
   }
 }
+
+function outOfChina(lat, lng) {
+  return lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271;
+}
+
+function transformLatitude(x, y) {
+  let result = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y +
+    0.2 * Math.sqrt(Math.abs(x));
+  result += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
+  result += (20 * Math.sin(y * Math.PI) + 40 * Math.sin(y / 3 * Math.PI)) * 2 / 3;
+  result += (160 * Math.sin(y / 12 * Math.PI) + 320 * Math.sin(y * Math.PI / 30)) * 2 / 3;
+  return result;
+}
+
+function transformLongitude(x, y) {
+  let result = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y +
+    0.1 * Math.sqrt(Math.abs(x));
+  result += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
+  result += (20 * Math.sin(x * Math.PI) + 40 * Math.sin(x / 3 * Math.PI)) * 2 / 3;
+  result += (150 * Math.sin(x / 12 * Math.PI) + 300 * Math.sin(x / 30 * Math.PI)) * 2 / 3;
+  return result;
+}
+
+function wgs84ToBd09(lat, lng) {
+  if (outOfChina(lat, lng)) return { latitude: lat, longitude: lng };
+  let gcjLat = lat;
+  let gcjLng = lng;
+  const axis = 6378245;
+  const eccentricity = 0.006693421622965943;
+  let dLat = transformLatitude(lng - 105, lat - 35);
+  let dLng = transformLongitude(lng - 105, lat - 35);
+  const radLat = lat / 180 * Math.PI;
+  let magic = Math.sin(radLat);
+  magic = 1 - eccentricity * magic * magic;
+  const sqrtMagic = Math.sqrt(magic);
+  dLat = dLat * 180 / ((axis * (1 - eccentricity)) / (magic * sqrtMagic) * Math.PI);
+  dLng = dLng * 180 / (axis / sqrtMagic * Math.cos(radLat) * Math.PI);
+  gcjLat += dLat;
+  gcjLng += dLng;
+  const z = Math.sqrt(gcjLng * gcjLng + gcjLat * gcjLat) +
+    0.00002 * Math.sin(gcjLat * Math.PI * 3000 / 180);
+  const theta = Math.atan2(gcjLat, gcjLng) +
+    0.000003 * Math.cos(gcjLng * Math.PI * 3000 / 180);
+  return { latitude: z * Math.sin(theta) + 0.006,
+    longitude: z * Math.cos(theta) + 0.0065 };
+}
+
+$('#sign-use-browser-location').addEventListener('click', () => {
+  if (!navigator.geolocation) {
+    showSignResult(false, '当前环境不支持设备定位');
+    return;
+  }
+  showSignResult(true, '正在读取当前设备定位…');
+  navigator.geolocation.getCurrentPosition((position) => {
+    fillOwnLocation(position.coords.latitude, position.coords.longitude,
+      position.coords.accuracy);
+  }, (error) => showSignResult(false, '定位失败：' + error.message), {
+    enableHighAccuracy: true, timeout: 15000, maximumAge: 30000,
+  });
+});
+
+$('#sign-save-location').addEventListener('click', () => {
+  const location = ownLocationFromInputs();
+  if (!location) {
+    showSignResult(false, '请先填写有效的当前位置、纬度和经度');
+    return;
+  }
+  localStorage.setItem(locationStorageKey(), JSON.stringify(location));
+  updateSignSubmitState();
+  showSignResult(true, '已保存为当前账号的本机位置预设');
+});
+
+['#sign-my-address', '#sign-my-latitude', '#sign-my-longitude'].forEach((selector) => {
+  $(selector).addEventListener('input', () => {
+    updateSignSubmitState();
+    updateTeacherDistance();
+  });
+});
+
+// 手势 / 签到码手动输入：输入有效码后才允许提交
+$('#sign-code-value').addEventListener('input', () => {
+  updateSignSubmitState();
+});
 
 function renderSignQrcode(dataUri) {
   const img = $('#sign-qrcode-img');
@@ -1087,7 +1546,7 @@ $('#sign-photo-upload').addEventListener('click', async () => {
     grid.prepend(item);
     $('#sign-photo-empty').hidden = true;
     signState.selectedObjectId = data.objectId;
-    $('#sign-submit').disabled = false;
+    updateSignSubmitState();
     showSignResult(true, '照片已上传并选用，点击「签到」提交');
   } catch (err) {
     showSignResult(false, '上传失败：' + err.message);
@@ -1097,7 +1556,12 @@ $('#sign-photo-upload').addEventListener('click', async () => {
   }
 });
 
-$('#sign-submit').addEventListener('click', async () => {
+$('#sign-submit').addEventListener('click', () => {
+  submitSign();
+});
+
+// 提交签到（按钮点击与验证码通过后的自动重提交共用）
+async function submitSign() {
   const btn = $('#sign-submit');
   btn.disabled = true;
   btn.textContent = '签到中…';
@@ -1117,11 +1581,30 @@ $('#sign-submit').addEventListener('click', async () => {
     }
     payload.objectId = signState.selectedObjectId;
   }
-  if (signState.signType === '位置签到' &&
-      signState.location && $('#sign-use-location').checked) {
-    payload.address = signState.location.text;
-    payload.latitude = signState.location.latitude;
-    payload.longitude = signState.location.longitude;
+  if (signState.signType === '手势签到' || signState.signType === '签到码签到') {
+    payload.signCode = $('#sign-code-value').value.trim();
+    if (!payload.signCode) {
+      showSignResult(false, '平台未公开本次手势/签到码，请手动输入后再提交');
+      btn.disabled = false;
+      btn.textContent = '签到';
+      return;
+    }
+  }
+  if (signState.locationRequired) {
+    const location = ownLocationFromInputs();
+    if (!location) {
+      showSignResult(false, '请先获取当前设备定位或填写自己的位置预设');
+      btn.disabled = false;
+      btn.textContent = '签到';
+      return;
+    }
+    payload.address = location.text;
+    payload.latitude = location.latitude;
+    payload.longitude = location.longitude;
+  }
+  // 携带本人手动完成官方交互式验证码后得到的二次验证令牌（可为空）
+  if (signState.validate) {
+    payload.validate = signState.validate;
   }
   try {
     const res = await fetch('/api/sign/do', {
@@ -1133,6 +1616,10 @@ $('#sign-submit').addEventListener('click', async () => {
     if (data.ok) {
       showSignResult(true, '√ ' + (data.message || '签到成功'));
       setTimeout(closeSignModal, 1500);
+    } else if (data.needCaptcha) {
+      // 触发图形验证码：弹出官方验证码组件，由本人手动完成
+      showSignResult(false, data.message || '需要完成图形验证码');
+      showSignCaptcha();
     } else {
       showSignResult(false, data.message || '签到失败');
     }
@@ -1142,7 +1629,7 @@ $('#sign-submit').addEventListener('click', async () => {
     btn.disabled = false;
     btn.textContent = '签到';
   }
-});
+}
 
 function showSignResult(ok, message) {
   const el = $('#sign-result');

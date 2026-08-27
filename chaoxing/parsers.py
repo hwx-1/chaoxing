@@ -143,6 +143,28 @@ def parse_course_page(html):
     return work_url, exam_url
 
 
+def parse_course_context(html):
+    """Extract navigation parameters injected by the student course page."""
+    soup = BeautifulSoup(html, "html.parser")
+    result = {}
+    selectors = {
+        "courseId": ("courseid", "courseId"),
+        "clazzId": ("clazzid", "classid", "clazzId", "classId"),
+        "cpi": ("cpi",),
+        "enc": ("enc",),
+        "ut": ("heardUt", "ut"),
+    }
+    for target, names in selectors.items():
+        node = None
+        for name in names:
+            node = soup.find(id=name) or soup.find(attrs={"name": name})
+            if node and node.get("value") not in (None, ""):
+                break
+        if node and node.get("value") not in (None, ""):
+            result[target] = str(node.get("value")).strip()
+    return result
+
+
 def _find_data_url(soup, title):
     for el in soup.find_all(attrs={"title": title}):
         url = el.get("data-url")
@@ -157,6 +179,7 @@ def ensure_course_params(url, course):
     不同入口的参数命名风格不同：
     - examlist 入口（exam-ans/exam/test/examcode/examlist）用驼峰 courseId/classId
     - work/list 系列入口用小写 courseid/clazzid
+    - 学生页面提供的 enc/ut 会原样带入，不能用其他课程的数据替代
     已有参数（不论大小写）不重复追加。
     """
     parts = urlsplit(url)
@@ -168,6 +191,8 @@ def ensure_course_params(url, course):
         (("courseid",), "courseId", "courseid", "courseId"),
         (("clazzid", "classid"), "classId", "clazzid", "clazzId"),
         (("cpi",), "cpi", "cpi", "cpi"),
+        (("enc",), "enc", "enc", "enc"),
+        (("ut",), "ut", "ut", "ut"),
     ]
     for aliases, camel_name, lower_name, source_key in spec:
         if any(name in have for name in aliases):

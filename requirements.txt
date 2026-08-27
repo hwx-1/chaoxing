@@ -3,3 +3,6 @@ urllib3<2  # macOS 系统 Python 自带 LibreSSL，urllib3 2.x 存在兼容问�
 beautifulsoup4>=4.11
 pycryptodome>=3.18
 flask>=3.0
+keyring>=24.0
+argon2-cffi>=23.1
+pytest>=8.0

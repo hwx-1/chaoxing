@@ -14,6 +14,7 @@
 """
 
 import json
+import os
 import queue
 import threading
 import time
@@ -23,9 +24,27 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 
 from chaoxing import parsers
 from chaoxing.ai import AIAnswerer
+from chaoxing.ai_models import OpenAICompatibleModel
+from chaoxing.answering import AnswerDecisionEngine
+from chaoxing.assessment_executors import AssessmentExecutors
+from chaoxing.assessment import AssessmentError, validate_assessment_url
 from chaoxing.client import ChaoxingClient, ChaoxingError, LoginError
-from chaoxing.signer import SignError, Signer
+from chaoxing.foundation import ApplicationRuntime
+from chaoxing.notifications import (
+    Notification, NotificationError, NotificationService, WxPusherClient,
+)
+from chaoxing.orders import (
+    InvalidTransition, OrderError, OrderItemSpec, OrderStatus,
+)
+from chaoxing.query_executors import QueryExecutors
+from chaoxing.redaction import stable_hash
+from chaoxing.secrets import CredentialError, build_credential_store
+from chaoxing.signer import CaptchaRequired, SignError, Signer
+from chaoxing.sign_executors import SignExecutors
 from chaoxing.study import StudyEngine, StudyError
+from chaoxing.study_executors import StudyExecutors
+from chaoxing.storage import SCHEMA_VERSION
+from chaoxing.worker import OrderWorker
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.json.ensure_ascii = False
@@ -69,6 +88,7 @@ def _accounts_brief():
         "phone": phone,
         "name": ((a.get("student") or {}).get("name")) or phone,
         "uid": (a.get("student") or {}).get("uid") or "",
+        "id": a.get("accountId") or "",
         "current": phone == _current_phone,
     } for phone, a in _accounts.items()]
 
@@ -77,6 +97,97 @@ def _find_course(course_id, account):
     """按 courseId 在指定账号的课程缓存中查找课程。"""
     return next((c for c in (account.get("courses") or [])
                  if c["courseId"] == str(course_id)), None)
+
+
+def _foundation():
+    """Lazily initialize persistent infrastructure.
+
+    Tests and future desktop composition can inject an isolated runtime through
+    ``app.extensions['xxt_runtime']`` before the first v2 request.
+    """
+    runtime = app.extensions.get("xxt_runtime")
+    if runtime is None:
+        runtime = ApplicationRuntime.create()
+        app.extensions["xxt_runtime"] = runtime
+    if app.extensions.get("xxt_executors_runtime") is not runtime:
+        QueryExecutors(_account_by_id).register(runtime.executors)
+        SignExecutors(_account_by_id).register(runtime.executors)
+        StudyExecutors(_account_by_id).register(runtime.executors)
+        AssessmentExecutors(_account_by_id, _answer_engine).register(runtime.executors)
+        runtime.workers.on_result = _send_order_notification
+        app.extensions["xxt_executors_runtime"] = runtime
+    if app.config.get("XXT_BACKGROUND_WORKERS") and not runtime.workers.running:
+        runtime.workers.start()
+    return runtime
+
+
+def _account_by_id(account_id):
+    return next((account for account in _accounts.values()
+                 if account.get("accountId") == account_id), None)
+
+
+def _persistent_account_id(phone, account):
+    account_id = account.get("accountId")
+    if not account_id:
+        account_id = stable_hash("chaoxing-account:%s" % phone)[:32]
+        account["accountId"] = account_id
+    student = account.get("student") or {}
+    _foundation().database.upsert_account(
+        account_id, phone, student.get("name") or "", student.get("uid") or "")
+    return account_id
+
+
+def _credential_store():
+    store = app.extensions.get("xxt_credential_store")
+    if store is None:
+        store = build_credential_store(
+            _foundation().config.paths.secrets,
+            os.environ.get("XXT_MASTER_PASSWORD") or "")
+        app.extensions["xxt_credential_store"] = store
+    return store
+
+
+def _wxpusher_key(account_id):
+    return "wxpusher:%s" % account_id
+
+
+def _wxpusher_config(account_id):
+    try:
+        return _credential_store().get(_wxpusher_key(account_id)) or {}
+    except CredentialError:
+        return {}
+
+
+def _ai_models_key(account_id):
+    return "ai-models:%s" % account_id
+
+
+def _ai_models_config(account_id):
+    try:
+        return _credential_store().get(_ai_models_key(account_id)) or {}
+    except CredentialError:
+        return {}
+
+
+def _answer_engine(account_id):
+    config = _ai_models_config(account_id)
+    primary = config.get("primary") or {}
+    reviewer = config.get("reviewer") or {}
+    if not all((primary.get("baseUrl"), primary.get("apiKey"), primary.get("model"),
+                reviewer.get("baseUrl"), reviewer.get("apiKey"), reviewer.get("model"))):
+        return None
+    try:
+        return AnswerDecisionEngine(
+            _foundation().question_bank,
+            OpenAICompatibleModel(primary["baseUrl"], primary["apiKey"],
+                                  primary["model"]),
+            OpenAICompatibleModel(reviewer["baseUrl"], reviewer["apiKey"],
+                                  reviewer["model"]),
+            threshold=float(config.get("threshold") or
+                            _foundation().config.answer_confidence_threshold),
+        )
+    except (ValueError, TypeError):
+        return None
 
 
 # ------------------------------------------------------------------ 工具
@@ -144,14 +255,26 @@ def api_login():
         "client": client, "courses": courses, "student": student,
         "study": _new_study(),
     }
+    _persistent_account_id(str(phone), _accounts[str(phone)])
+    credential_warning = ""
+    if bool(data.get("remember")):
+        try:
+            _credential_store().set(
+                "account:%s" % _accounts[str(phone)]["accountId"],
+                {"phone": phone, "password": password})
+        except CredentialError as exc:
+            credential_warning = "登录成功，但凭证保存失败：%s" % exc
     global _current_phone
     _current_phone = str(phone)
-    return jsonify({
+    result = {
         "ok": True, "scheme": scheme, "student": student,
         "courses": courses,
         "accounts": _accounts_brief(),
         "current": _current_phone,
-    })
+    }
+    if credential_warning:
+        result["warning"] = credential_warning
+    return jsonify(result)
 
 
 @app.route("/api/status")
@@ -202,6 +325,414 @@ def api_courses():
     except (ChaoxingError, requests.RequestException) as exc:
         return jsonify({"ok": False, "message": "课程获取失败：%s" % exc}), 500
     return jsonify({"ok": True, "courses": account["courses"]})
+
+
+# ------------------------------------------------------------------ 持久化订单 API（v2，渐进替换旧内存任务）
+
+_ORDER_KINDS = {"query", "sign", "study", "homework", "exam"}
+
+
+def _order_account():
+    phone = _arg_account() or _current_phone
+    account, err = _require_account(phone)
+    if err:
+        return None, None, err
+    return account, _persistent_account_id(phone, account), None
+
+
+def _owned_order(order_id, account_id, include_items=True):
+    order = _foundation().orders.get_order(order_id, include_items=include_items)
+    return order if order and order.get("account_id") == account_id else None
+
+
+@app.route("/api/v2/runtime")
+def api_v2_runtime():
+    runtime = _foundation()
+    return jsonify({
+        "ok": True,
+        "schemaVersion": SCHEMA_VERSION,
+        "databaseReady": runtime.database.path.exists(),
+        "executors": runtime.executors.kinds(),
+    })
+
+
+@app.route("/api/v2/orders", methods=["GET", "POST"])
+def api_v2_orders():
+    _, account_id, err = _order_account()
+    if err:
+        return err
+    repository = _foundation().orders
+    if request.method == "GET":
+        try:
+            limit = int(request.args.get("limit") or 100)
+        except ValueError:
+            limit = 100
+        return jsonify({
+            "ok": True,
+            "orders": repository.list_orders(account_id=account_id, limit=limit),
+        })
+
+    payload = request.get_json(force=True, silent=True) or {}
+    kind = str(payload.get("kind") or "").strip()
+    if kind not in _ORDER_KINDS:
+        return jsonify({"ok": False, "message": "不支持的订单类型"}), 400
+    raw_items = payload.get("items") or []
+    if not isinstance(raw_items, list) or not raw_items:
+        return jsonify({"ok": False, "message": "订单至少需要一个任务项"}), 400
+    if len(raw_items) > 500:
+        return jsonify({"ok": False, "message": "单个订单最多 500 个任务项"}), 400
+    try:
+        items = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            item_payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+            item_key = str(item.get("idempotencyKey") or "") or None
+            if kind == "sign" and not item_key and item_payload.get("activeId"):
+                item_key = "sign:%s:%s" % (account_id, item_payload["activeId"])
+            items.append(OrderItemSpec(
+                kind=str(item.get("kind") or kind), payload=item_payload,
+                idempotency_key=item_key,
+                requires_confirmation=bool(item.get("requiresConfirmation", False)),
+                priority=int(item.get("priority") or 0),
+            ))
+        if len(items) != len(raw_items):
+            raise ValueError("任务项格式错误")
+        order = repository.create_order(
+            account_id, kind, items,
+            payload=payload.get("payload") if isinstance(payload.get("payload"), dict) else {},
+            policy=payload.get("policy") if isinstance(payload.get("policy"), dict) else {},
+            idempotency_key=str(payload.get("idempotencyKey") or "") or None,
+            queue=bool(payload.get("queue", True)),
+        )
+    except (OrderError, ValueError, TypeError) as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 409
+    _foundation().workers.wake()
+    return jsonify({"ok": True, "order": order}), 201
+
+
+@app.route("/api/v2/assessments/prepare", methods=["POST"])
+def api_v2_assessment_prepare():
+    """Create one explicit, user-initiated read/answer-draft order."""
+    account, account_id, err = _order_account()
+    if err:
+        return err
+    payload = request.get_json(force=True, silent=True) or {}
+    kind = str(payload.get("kind") or "").strip()
+    if kind not in {"homework", "exam"}:
+        return jsonify({"ok": False, "message": "kind 必须是 homework 或 exam"}), 400
+    try:
+        url = validate_assessment_url(payload.get("url"))
+    except AssessmentError as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 400
+    course_id = str(payload.get("courseId") or "").strip()
+    clazz_id = str(payload.get("clazzId") or "").strip()
+    if course_id and not any(
+            str(course.get("courseId")) == course_id and
+            (not clazz_id or str(course.get("clazzId")) == clazz_id)
+            for course in account.get("courses") or []):
+        return jsonify({"ok": False, "message": "课程不属于当前账号"}), 403
+    request_key = str(payload.get("idempotencyKey") or "").strip()
+    if not request_key or len(request_key) > 200:
+        return jsonify({"ok": False,
+                        "message": "需要不超过 200 字符的 idempotencyKey"}), 400
+    idempotency_key = "assessment:%s:%s" % (account_id, request_key)
+    existing = _foundation().orders.find_by_idempotency_key(
+        idempotency_key, include_items=True)
+    if existing:
+        return jsonify({"ok": True, "order": existing, "duplicate": True})
+    item_payload = {
+        "url": url, "assessmentKind": kind,
+        "courseId": course_id, "clazzId": clazz_id,
+        "title": str(payload.get("title") or "")[:500],
+    }
+    try:
+        order = _foundation().orders.create_order(
+            account_id, kind,
+            [OrderItemSpec("assessment_prepare", item_payload,
+                           idempotency_key=idempotency_key + ":prepare")],
+            payload={"title": item_payload["title"], "courseId": course_id},
+            policy={"continueOnError": False},
+            idempotency_key=idempotency_key,
+        )
+    except OrderError as exc:
+        existing = _foundation().orders.find_by_idempotency_key(
+            idempotency_key, include_items=True)
+        if existing:
+            return jsonify({"ok": True, "order": existing, "duplicate": True})
+        return jsonify({"ok": False, "message": str(exc)}), 409
+    _foundation().workers.wake()
+    return jsonify({"ok": True, "order": order, "duplicate": False}), 201
+
+
+@app.route("/api/v2/orders/<order_id>")
+def api_v2_order_detail(order_id):
+    _, account_id, err = _order_account()
+    if err:
+        return err
+    order = _owned_order(order_id, account_id)
+    if not order:
+        return jsonify({"ok": False, "message": "订单不存在"}), 404
+    return jsonify({"ok": True, "order": order})
+
+
+@app.route("/api/v2/orders/<order_id>/events")
+def api_v2_order_events(order_id):
+    _, account_id, err = _order_account()
+    if err:
+        return err
+    if not _owned_order(order_id, account_id, include_items=False):
+        return jsonify({"ok": False, "message": "订单不存在"}), 404
+    try:
+        after_id = int(request.args.get("afterId") or 0)
+    except ValueError:
+        after_id = 0
+    return jsonify({"ok": True,
+                    "events": _foundation().orders.events(order_id, after_id)})
+
+
+@app.route("/api/v2/orders/<order_id>/confirm", methods=["POST"])
+def api_v2_order_confirm(order_id):
+    _, account_id, err = _order_account()
+    if err:
+        return err
+    order = _owned_order(order_id, account_id)
+    if not order:
+        return jsonify({"ok": False, "message": "订单不存在"}), 404
+    payload = request.get_json(force=True, silent=True) or {}
+    item_id = str(payload.get("itemId") or "")
+    if not item_id or not any(item["id"] == item_id for item in order["items"]):
+        return jsonify({"ok": False, "message": "待确认任务项不存在"}), 404
+    try:
+        confirmed = _foundation().orders.confirm_item(
+            item_id, str(payload.get("note") or "本地界面确认"))
+    except (OrderError, InvalidTransition) as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 409
+    return jsonify({"ok": True, "order": confirmed})
+
+
+@app.route("/api/v2/orders/<order_id>/cancel", methods=["POST"])
+def api_v2_order_cancel(order_id):
+    _, account_id, err = _order_account()
+    if err:
+        return err
+    if not _owned_order(order_id, account_id, include_items=False):
+        return jsonify({"ok": False, "message": "订单不存在"}), 404
+    cancelled = _foundation().orders.request_cancel(order_id)
+    _foundation().workers.wake()
+    return jsonify({"ok": True, "order": cancelled})
+
+
+@app.route("/api/v2/orders/<order_id>/resume", methods=["POST"])
+def api_v2_order_resume(order_id):
+    _, account_id, err = _order_account()
+    if err:
+        return err
+    if not _owned_order(order_id, account_id, include_items=False):
+        return jsonify({"ok": False, "message": "订单不存在"}), 404
+    payload = request.get_json(force=True, silent=True) or {}
+    try:
+        resumed = _foundation().orders.resume_order(
+            order_id,
+            verified_remote_state=bool(payload.get("verifiedRemoteState", False)))
+    except (OrderError, InvalidTransition) as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 409
+    _foundation().workers.wake()
+    return jsonify({"ok": True, "order": resumed})
+
+
+@app.route("/api/v2/worker/tick", methods=["POST"])
+def api_v2_worker_tick():
+    """Execute at most one supported queued order.
+
+    This local endpoint is the bridge used by the current UI.  The desktop and
+    headless service will call the same worker from their persistent worker
+    loop, without exposing a remote approval surface.
+    """
+    _, _, err = _order_account()
+    if err:
+        return err
+    runtime = _foundation()
+    worker = OrderWorker(runtime.orders, runtime.executors,
+                         "flask-local-worker", lease_seconds=120)
+    order = worker.run_once()
+    warning = _send_order_notification(order) if order else ""
+    result = {"ok": True, "ran": order is not None, "order": order}
+    if warning:
+        result["notificationWarning"] = warning
+    return jsonify(result)
+
+
+@app.route("/api/v2/workers", methods=["GET", "POST", "DELETE"])
+def api_v2_workers():
+    _, _, err = _order_account()
+    if err:
+        return err
+    workers = _foundation().workers
+    if request.method == "POST":
+        recovered = workers.start()
+        return jsonify({"ok": True, "recoveredOrders": recovered,
+                        "workers": workers.snapshot()})
+    if request.method == "DELETE":
+        stopped = workers.stop(timeout=10)
+        return jsonify({"ok": stopped, "workers": workers.snapshot()}), \
+            (200 if stopped else 202)
+    return jsonify({"ok": True, "workers": workers.snapshot()})
+
+
+def _send_order_notification(order):
+    status = (order or {}).get("status")
+    if status not in {"waiting_confirmation", "succeeded", "partial", "failed"}:
+        return ""
+    config = _wxpusher_config(order["account_id"])
+    if not config.get("appToken") or not config.get("uids"):
+        return ""
+    if status == "waiting_confirmation":
+        event_type, title = "action_required", "任务需要本地处理"
+    elif status == "failed":
+        event_type, title = "task_failed", "任务执行失败"
+    else:
+        event_type, title = "order_finished", "订单执行完成"
+    client = WxPusherClient(
+        config["appToken"], config["uids"],
+        endpoint=_foundation().config.wxpusher_endpoint)
+    service = NotificationService(_foundation().database, client)
+    try:
+        service.publish(Notification(
+            event_type, title,
+            "订单 %s\n类型：%s\n状态：%s\n请回到本地程序查看详情。" %
+            (order["id"][:8], order.get("kind") or "-", status),
+            order_id=order["id"]))
+    except NotificationError as exc:
+        return str(exc)
+    return ""
+
+
+def _masked_uid(uid):
+    uid = str(uid or "")
+    if len(uid) <= 8:
+        return "*" * len(uid)
+    return "%s***%s" % (uid[:4], uid[-4:])
+
+
+@app.route("/api/v2/settings/wxpusher", methods=["GET", "PUT", "DELETE"])
+def api_v2_wxpusher_settings():
+    _, account_id, err = _order_account()
+    if err:
+        return err
+    try:
+        store = _credential_store()
+        if request.method == "GET":
+            config = store.get(_wxpusher_key(account_id)) or {}
+            return jsonify({
+                "ok": True,
+                "configured": bool(config.get("appToken") and config.get("uids")),
+                "uids": [_masked_uid(uid) for uid in config.get("uids") or []],
+            })
+        if request.method == "DELETE":
+            store.delete(_wxpusher_key(account_id))
+            return jsonify({"ok": True})
+        payload = request.get_json(force=True, silent=True) or {}
+        app_token = str(payload.get("appToken") or "").strip()
+        uids = [str(uid).strip() for uid in payload.get("uids") or []
+                if str(uid).strip()]
+        if not app_token or not uids:
+            return jsonify({"ok": False,
+                            "message": "请填写 WxPusher appToken 和至少一个 UID"}), 400
+        store.set(_wxpusher_key(account_id), {
+            "appToken": app_token, "uids": uids,
+        })
+    except CredentialError as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 503
+    return jsonify({"ok": True, "configured": True,
+                    "uids": [_masked_uid(uid) for uid in uids]})
+
+
+@app.route("/api/v2/settings/wxpusher/test", methods=["POST"])
+def api_v2_wxpusher_test():
+    _, account_id, err = _order_account()
+    if err:
+        return err
+    config = _wxpusher_config(account_id)
+    if not config.get("appToken") or not config.get("uids"):
+        return jsonify({"ok": False, "message": "WxPusher 尚未配置"}), 409
+    client = WxPusherClient(
+        config["appToken"], config["uids"],
+        endpoint=_foundation().config.wxpusher_endpoint)
+    try:
+        result = client.send(Notification(
+            "test", "学习通助手测试消息", "WxPusher 配置成功。"))
+    except NotificationError as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 502
+    return jsonify({"ok": True, "messageId": result.message_id})
+
+
+def _public_model_config(model):
+    model = model or {}
+    return {
+        "baseUrl": str(model.get("baseUrl") or ""),
+        "model": str(model.get("model") or ""),
+        "hasApiKey": bool(model.get("apiKey")),
+    }
+
+
+def _validated_model_config(payload, existing):
+    if not isinstance(payload, dict):
+        raise ValueError("模型配置格式错误")
+    base_url = str(payload.get("baseUrl") or "").strip().rstrip("/")
+    model = str(payload.get("model") or "").strip()
+    api_key = str(payload.get("apiKey") or existing.get("apiKey") or "").strip()
+    # Constructing a provider performs the URL security validation as well.
+    OpenAICompatibleModel(base_url, api_key or "placeholder", model or "placeholder")
+    if not model or not api_key:
+        raise ValueError("每个模型都需要 baseUrl、model 和 apiKey")
+    return {"baseUrl": base_url, "model": model, "apiKey": api_key}
+
+
+@app.route("/api/v2/settings/ai-models", methods=["GET", "PUT", "DELETE"])
+def api_v2_ai_model_settings():
+    _, account_id, err = _order_account()
+    if err:
+        return err
+    try:
+        store = _credential_store()
+        existing = store.get(_ai_models_key(account_id)) or {}
+        if request.method == "GET":
+            return jsonify({
+                "ok": True,
+                "configured": _answer_engine(account_id) is not None,
+                "primary": _public_model_config(existing.get("primary")),
+                "reviewer": _public_model_config(existing.get("reviewer")),
+                "threshold": float(existing.get("threshold") or
+                                   _foundation().config.answer_confidence_threshold),
+            })
+        if request.method == "DELETE":
+            store.delete(_ai_models_key(account_id))
+            return jsonify({"ok": True})
+        payload = request.get_json(force=True, silent=True) or {}
+        primary = _validated_model_config(
+            payload.get("primary"), existing.get("primary") or {})
+        reviewer = _validated_model_config(
+            payload.get("reviewer"), existing.get("reviewer") or {})
+        threshold = float(payload.get("threshold") or
+                          _foundation().config.answer_confidence_threshold)
+        if not 0.5 <= threshold <= 1.0:
+            raise ValueError("置信度阈值必须在 0.5 到 1.0 之间")
+        config = {"primary": primary, "reviewer": reviewer,
+                  "threshold": threshold}
+        store.set(_ai_models_key(account_id), config)
+    except (CredentialError, ValueError, TypeError) as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 400
+    warning = ""
+    if (primary["baseUrl"], primary["model"]) == \
+            (reviewer["baseUrl"], reviewer["model"]):
+        warning = "主模型和复核模型相同，无法提供真正独立的交叉复核"
+    return jsonify({
+        "ok": True, "configured": True,
+        "primary": _public_model_config(primary),
+        "reviewer": _public_model_config(reviewer),
+        "threshold": threshold, "warning": warning,
+    })
 
 
 # ------------------------------------------------------------------ 流式抓取（SSE）
@@ -313,7 +844,13 @@ def api_sign_options():
                 photos = signer.get_activity_photos(course_id, class_id, active_id)
             except requests.RequestException:
                 photos = []
-        if sign_type == "二维码签到":
+        if sign_type in {"手势签到", "签到码签到"}:
+            # Establish the same mobile-page state as the official client.
+            try:
+                presign_html = signer.pre_sign(course_id, class_id, active_id)
+            except requests.RequestException:
+                presign_html = ""
+        elif sign_type == "二维码签到":
             # 预签到页面可能含二维码；同时尝试二维码图片接口
             try:
                 presign_html = signer.pre_sign(course_id, class_id, active_id)
@@ -321,48 +858,42 @@ def api_sign_options():
                 presign_html = ""
             qrcode = signer.get_qrcode_image(active_id)
         elif sign_type == "位置签到":
-            _, lat0, lng0 = Signer.extract_location(detail)
-            if not (lat0 and lng0):
-                # 详情缺坐标：从预签到页面兜底提取
-                try:
-                    presign_html = signer.pre_sign(course_id, class_id, active_id)
-                except requests.RequestException:
-                    presign_html = ""
+            try:
+                presign_html = signer.pre_sign(course_id, class_id, active_id)
+            except requests.RequestException:
+                presign_html = ""
     except (SignError, requests.RequestException) as exc:
         return jsonify({"ok": False, "message": "签到详情获取失败：%s" % exc}), 500
-    # 位置签到：多字段兼容提取（详情 + 预签到页兜底）
-    location = None
+    # 教师指定地点只用于提示与位置展示，不能冒充学生当前位置。
+    required_location = None
     text, lat, lng = Signer.extract_location(detail)
-    if not (lat and lng) and presign_html:
-        text2, lat2, lng2 = _location_from_presign(presign_html)
-        text = text or text2
-        lat, lng = lat or lat2, lng or lng2
-    if text or (lat and lng):
-        location = {"text": text, "latitude": lat, "longitude": lng}
+    if text:
+        required_location = {"text": text,
+                             "range": str(detail.get("locationRange") or "")}
+        # 位置签到不向学生下发教师精确坐标，这里把坐标补全后返回给前端
+        # 展示：优先用 detail 下发的坐标，为空则用文字地址反查经纬度。
+        if lat not in ("", "-1", "0", "0.0") and \
+                lng not in ("", "-1", "0", "0.0"):
+            try:
+                required_location["latitude"] = float(lat)
+                required_location["longitude"] = float(lng)
+            except (TypeError, ValueError):
+                pass
+        else:
+            geo_lat, geo_lng = Signer.geocode_address(text)
+            if geo_lat is not None and geo_lng is not None:
+                required_location["latitude"] = geo_lat
+                required_location["longitude"] = geo_lng
     return jsonify({
         "ok": True,
         "signType": sign_type,
-        "signcode": str(detail.get("signcode") or ""),
-        "location": location,
+        "signcode": Signer.extract_sign_code(detail),
+        # ifopenAddress=1 表示该签到（含手势/签到码）要求上报位置
+        "ifopenAddress": int(detail.get("ifopenAddress") or 0),
+        "requiredLocation": required_location,
         "photos": photos,
         "qrcode": qrcode,
     })
-
-
-def _location_from_presign(html):
-    """从预签到页面提取教师指定位置（详情接口字段缺失时的兜底）。"""
-    import re as _re
-    text = lat = lng = ""
-    m = _re.search(r'locationText["\']?\s*[:=]\s*["\']([^"\']+)', html)
-    if m:
-        text = m.group(1)
-    m = _re.search(r'latitude["\']?\s*[:=]\s*["\']?(-?\d+\.?\d*)', html)
-    if m:
-        lat = m.group(1)
-    m = _re.search(r'longitude["\']?\s*[:=]\s*["\']?(-?\d+\.?\d*)', html)
-    if m:
-        lng = m.group(1)
-    return text, lat, lng
 
 
 @app.route("/api/sign/upload", methods=["POST"])
@@ -383,6 +914,19 @@ def api_sign_upload():
     return jsonify({"ok": True, "objectId": object_id})
 
 
+@app.route("/api/sign/reverse-geocode")
+def api_sign_reverse_geocode():
+    """坐标 → 中文地址（百度逆地理编码），用于自动填充当前位置描述。"""
+    latitude = request.args.get("latitude", "")
+    longitude = request.args.get("longitude", "")
+    if not (latitude and longitude):
+        return jsonify({"ok": False, "message": "缺少 latitude/longitude"}), 400
+    address = Signer.reverse_geocode(latitude, longitude)
+    if not address:
+        return jsonify({"ok": False, "message": "地址解析失败"}), 502
+    return jsonify({"ok": True, "address": address})
+
+
 @app.route("/api/sign/do", methods=["POST"])
 def api_sign_do():
     """执行远程签到（预签到 + 提交）。"""
@@ -401,12 +945,38 @@ def api_sign_do():
     address = str(payload.get("address") or "")
     latitude = str(payload.get("latitude") or "")
     longitude = str(payload.get("longitude") or "")
+    sign_code = str(payload.get("signCode") or "").strip()
+    # 本人手动完成官方交互式验证码后得到的二次验证令牌（可为空）
+    validate = str(payload.get("validate") or "").strip()
     signer = Signer(account["client"])
     try:
+        # 已签到则直接返回，避免重复提交触发风控
+        attended = signer.attend_status(active_id)
+        if attended is True:
+            return jsonify({"ok": True, "message": "已签到过，无需重复签到"})
+        if attended is None:
+            return jsonify({"ok": False,
+                            "message": "无法确认当前签到状态，已阻止重复提交"}), 409
+        # 手势 / 签到码：提交前先用官方校验接口确认（平台不公开码，
+        # 手动输入的码先经 checkSignCode 验证，错误则不消耗提交）
+        if sign_code:
+            code_ok, code_message = signer.check_sign_code(active_id, sign_code)
+            if code_ok is False:
+                return jsonify({"ok": False, "message": code_message}), 400
+            if code_ok is None:
+                return jsonify({"ok": False,
+                                "message": "无法校验手势/签到码（%s），已阻止提交"
+                                           % code_message}), 502
         signer.pre_sign(course_id, class_id, active_id)
         ok, message = signer.do_sign(active_id, name=name, object_id=object_id,
                                      address=address, latitude=latitude,
-                                     longitude=longitude)
+                                     longitude=longitude, course_id=course_id,
+                                     sign_code=sign_code, validate=validate)
+    except CaptchaRequired:
+        # 触发图形验证码：通知前端弹出官方验证码组件，由本人手动
+        # 完成验证后携带 validate 令牌重新调用本接口
+        return jsonify({"ok": False, "needCaptcha": True,
+                        "message": "签到要求图形验证码，请本人手动完成验证"})
     except (SignError, requests.RequestException) as exc:
         return jsonify({"ok": False, "message": "签到请求失败：%s" % exc}), 500
     return jsonify({"ok": ok, "message": message})
@@ -596,4 +1166,9 @@ def api_study_sessions():
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=8000, threaded=True)
+    app.config["XXT_BACKGROUND_WORKERS"] = True
+    runtime = _foundation()
+    try:
+        app.run(host="127.0.0.1", port=8000, threaded=True)
+    finally:
+        runtime.workers.stop(timeout=10)

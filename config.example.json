@@ -1,0 +1,9 @@
+{
+  "dataDir": ".xxt-data",
+  "logRetentionDays": 30,
+  "protocolDebugMinutes": 30,
+  "requestTimeoutSeconds": 20,
+  "workerCount": 4,
+  "answerConfidenceThreshold": 0.9,
+  "wxpusherEndpoint": "https://wxpusher.zjiecode.com/api/send/message"
+}

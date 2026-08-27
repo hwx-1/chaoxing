@@ -71,6 +71,10 @@ class StudyError(Exception):
     """章节学习流程异常。"""
 
 
+class StudyStopped(StudyError):
+    """用户主动停止章节学习，不计作远端协议错误。"""
+
+
 DEBUG_DIR = ".debug"
 
 
@@ -417,7 +421,7 @@ class StudyEngine:
             passed = False
             for _ in range(max_reports):
                 if stop_check and stop_check():
-                    return False, duration, played
+                    raise StudyStopped("视频播放已停止")
                 played = min(played + step, duration)
                 if scheme == "new":
                     enc = video_enc(course["clazzId"], userid, job_id, object_id,
@@ -474,7 +478,8 @@ class StudyEngine:
 
     # -------------------------------------------------------------- 文档 / PPT
 
-    def read_document(self, course, attachment, chapter, userid=""):
+    def read_document(self, course, attachment, chapter, userid="",
+                      stop_check=None):
         """阅读文档/PPT 任务点（type=document，含 .pptx/.pdf/.doc 等）。
 
         链路：逐页 data-xxt ac_mark（模拟翻页埋点）→ mooc-ans/job/document
@@ -501,6 +506,8 @@ class StudyEngine:
         ext = getattr(self, "_last_ext", "")
 
         for i in range(pagenum):
+            if stop_check and stop_check():
+                raise StudyStopped("文档阅读已停止")
             # 翻页进度推送（供前端进度条实时刷新）
             self.emit("doc_progress", name=title, page=i + 1, total=pagenum)
             h = min(300 * i, 300 * pagenum)
@@ -520,7 +527,10 @@ class StudyEngine:
                 }, timeout=self.client.timeout)
             except requests.RequestException:
                 pass   # 埋点失败不阻断主流程
-            self._sleep_interruptible(random.uniform(0.5, 1.5), None)
+            self._sleep_interruptible(random.uniform(0.5, 1.5), stop_check)
+
+        if stop_check and stop_check():
+            raise StudyStopped("文档阅读已停止")
 
         response = self.client.session.get(JOB_DOCUMENT_URL, params={
             "jobid": job_id,
@@ -640,16 +650,19 @@ class StudyEngine:
         :param review: 复习模式——已完成的任务点也从 0 重新学习
         """
         stats = {"chaptersDone": 0, "chaptersTotal": 0, "videos": 0,
-                 "videoSeconds": 0, "docs": 0, "quizzes": 0, "errors": 0}
+                 "videoSeconds": 0, "docs": 0, "quizzes": 0,
+                 "unsupported": 0, "errors": 0}
         all_chapters = self.get_chapters(course)
         wanted = set(knowledge_ids)
         selected = [c for c in all_chapters if c["knowledgeId"] in wanted]
         stats["chaptersTotal"] = len(selected)
         self.emit("meta", stats=dict(stats))
 
+        stopped = False
         for chapter in selected:
             if stop_check and stop_check():
                 self.emit("log", message="已停止")
+                stopped = True
                 break
             self.emit("chapter_start", name=chapter["name"])
             try:
@@ -662,18 +675,38 @@ class StudyEngine:
                 self.emit("log", message="「%s」无任务点，跳过" % chapter["name"])
             for attachment in attachments:
                 if stop_check and stop_check():
+                    stopped = True
                     break
                 atype = attachment.get("type")
-                if atype in ("video", "video2") and do_video:
-                    self._run_video(course, attachment, userid, speed, stats,
-                                    stop_check, review)
-                elif atype in ("document", "ppt") and do_doc:
-                    self._run_document(course, attachment, chapter, userid, stats)
-                elif atype == "workid" and do_quiz:
-                    self._run_quiz(course, attachment, ai_answerer, stats)
+                try:
+                    if atype in ("video", "video2") and do_video:
+                        self._run_video(course, attachment, userid, speed, stats,
+                                        stop_check, review)
+                    elif atype in ("document", "ppt") and do_doc:
+                        self._run_document(course, attachment, chapter, userid,
+                                           stats, stop_check)
+                    elif atype == "workid" and do_quiz:
+                        self._run_quiz(course, attachment, ai_answerer, stats,
+                                       stop_check)
+                    elif atype not in ("video", "video2", "document", "ppt", "workid"):
+                        stats["unsupported"] += 1
+                        self.emit("unsupported", attachmentType=atype or "unknown",
+                                  message="暂不支持的任务点，已转人工处理")
+                except StudyStopped:
+                    stopped = True
+                    self.emit("log", message="已停止")
+                    break
+            if stopped:
+                break
             stats["chaptersDone"] += 1
             self.emit("chapter_done", name=chapter["name"], stats=dict(stats))
-        self.emit("done", stats=dict(stats))
+        if stopped:
+            self.emit("stopped", stats=dict(stats))
+        else:
+            self.emit("done", stats=dict(stats))
+        result = dict(stats)
+        result["stopped"] = stopped
+        return result
 
     def _run_video(self, course, attachment, userid, speed, stats, stop_check,
                    review=False):
@@ -687,6 +720,8 @@ class StudyEngine:
                 stop_check=stop_check, review=review,
                 on_progress=lambda p, d: self.emit(
                     "video_progress", name=title, played=p, duration=d))
+        except StudyStopped:
+            raise
         except (StudyError, requests.RequestException) as exc:
             stats["errors"] += 1
             self.emit("error", message="视频「%s」播放失败：%s" % (title, exc))
@@ -699,13 +734,17 @@ class StudyEngine:
             stats["errors"] += 1
             self.emit("error", message="视频「%s」未完成（%d/%d 秒）" % (title, played, duration))
 
-    def _run_document(self, course, attachment, chapter, userid, stats):
+    def _run_document(self, course, attachment, chapter, userid, stats,
+                      stop_check=None):
         """执行单个文档/PPT 任务点：上报阅读。"""
         prop = _property(attachment)
         title = prop.get("name") or prop.get("title") or "未命名文档"
         self.emit("doc_start", name=title)
         try:
-            ok, message = self.read_document(course, attachment, chapter, userid)
+            ok, message = self.read_document(course, attachment, chapter, userid,
+                                             stop_check=stop_check)
+        except StudyStopped:
+            raise
         except (StudyError, requests.RequestException) as exc:
             stats["errors"] += 1
             self.emit("error", message="文档「%s」阅读失败：%s" % (title, exc))
@@ -717,13 +756,16 @@ class StudyEngine:
             stats["errors"] += 1
             self.emit("error", message="文档「%s」阅读未成功：%s" % (title, message))
 
-    def _run_quiz(self, course, attachment, ai_answerer, stats):
+    def _run_quiz(self, course, attachment, ai_answerer, stats,
+                  stop_check=None):
         """执行单个章节测验：抓题 → AI 答题 → 提交。"""
         prop = _property(attachment)
         title = prop.get("title") or "章节测验"
         if ai_answerer is None or not ai_answerer.available():
             self.emit("error", message="未配置 AI，跳过测验「%s」" % title)
             return
+        if stop_check and stop_check():
+            raise StudyStopped("章节测验已停止")
         self.emit("quiz_start", name=title)
         try:
             questions = self.fetch_quiz(course, attachment)
@@ -735,6 +777,8 @@ class StudyEngine:
             stats["errors"] += 1
             self.emit("error", message="测验「%s」未解析到题目" % title)
             return
+        if stop_check and stop_check():
+            raise StudyStopped("章节测验已停止")
         self.emit("quiz_questions", name=title, count=len(questions))
         try:
             answers = ai_answerer.answer(questions)
@@ -742,6 +786,8 @@ class StudyEngine:
             stats["errors"] += 1
             self.emit("error", message="测验「%s」AI 答题失败：%s" % (title, exc))
             return
+        if stop_check and stop_check():
+            raise StudyStopped("章节测验已停止")
         self.emit("quiz_answers", name=title, questions=questions, answers=answers)
         try:
             ok, message = self.submit_quiz(course, attachment, questions, answers)
@@ -749,5 +795,10 @@ class StudyEngine:
             stats["errors"] += 1
             self.emit("error", message="测验「%s」提交失败：%s" % (title, exc))
             return
-        stats["quizzes"] += 1
-        self.emit("quiz_done", name=title, ok=ok, message=message)
+        if ok:
+            stats["quizzes"] += 1
+            self.emit("quiz_done", name=title, ok=True, message=message)
+        else:
+            stats["errors"] += 1
+            self.emit("error", message="测验「%s」提交未成功：%s" %
+                      (title, message))
